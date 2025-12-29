@@ -1,0 +1,190 @@
+version: "3.9"
+
+services:
+  # ============================================================
+  # Redis Cache / PubSub (START FIRST)
+  # ============================================================
+  redis:
+    image: redis:7-alpine
+    container_name: redis-cache
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    command: redis-server --appendonly yes
+    networks:
+      - sentinel-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # ============================================================
+  # MySQL Database
+  # ============================================================
+  mysql:
+    image: mysql:8.0
+    container_name: mysql-compliance
+    environment:
+      - MYSQL_DATABASE=compliance_db
+      - MYSQL_USER=${MYSQL_USER}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
+    ports:
+      - "3308:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - sentinel-network
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  # ============================================================
+  # Qdrant Vector Database
+  # ============================================================
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant-vectordb
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant-storage:/qdrant/storage
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  # ============================================================
+  # CSV Market Data Generator
+  # ============================================================
+  csv-market-generator:
+    build:
+      context: .
+      dockerfile: Dockerfile.csv-generator
+    container_name: csv-market-generator
+    volumes:
+      - ./data:/app/data
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  # ============================================================
+  # Market Data Streamer (Redis Publisher)
+  # ============================================================
+  market-streamer:
+    build:
+      context: .
+      dockerfile: Dockerfile.streamer
+    container_name: market-data-streamer
+    environment:
+      - REDIS_HOST=redis-cache
+      - REDIS_PORT=6379
+      - FINNHUB_API_KEY=${FINNHUB_API_KEY}
+      - ALPHA_VANTAGE_API_KEY=${ALPHA_VANTAGE_API_KEY}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  # ============================================================
+  # Pathway Compliance Sentinel (Core Pipeline)
+  # ============================================================
+  pathway-sentinel:
+    build:
+      context: .
+      dockerfile: Dockerfile.pipeline
+    container_name: compliance-sentinel
+    environment:
+      - PATHWAY_PERSISTENT_STORAGE=/app/data/pathway_storage
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/credentials/google-credentials.json
+      - GDRIVE_FOLDER_ID=${GDRIVE_FOLDER_ID}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - REDIS_HOST=redis-cache
+      - REDIS_PORT=6379
+      - MYSQL_HOST=mysql
+      - MYSQL_PORT=3306
+      - MYSQL_DB=compliance_db
+      - MYSQL_USER=${MYSQL_USER}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+    volumes:
+      - ./data:/app/data
+      - ./credentials:/app/credentials:ro
+      - ./src:/app/src
+      - ./rules:/app/rules
+      - gdrive-cache:/app/gdrive_cache
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      csv-market-generator:
+        condition: service_started
+    ports:
+      - "8000:8000"
+      - "8001:8001"
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  # ============================================================
+  # Streamlit Compliance Dashboard
+  # ============================================================
+  streamlit-dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.streamlit
+    container_name: compliance-dashboard
+    ports:
+      - "8502:8501"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - REDIS_HOST=redis-cache
+      - REDIS_PORT=6379
+      - MYSQL_HOST=mysql
+      - MYSQL_PORT=3306
+      - MYSQL_DB=compliance_db
+      - MYSQL_USER=${MYSQL_USER}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+    volumes:
+      - ./src:/app/src
+      - ./data:/app/data:ro
+      - ./rules:/app/rules:ro
+    depends_on:
+      - qdrant
+      - redis
+      - mysql
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+# ============================================================
+# Networks
+# ============================================================
+networks:
+  sentinel-network:
+    driver: bridge
+
+# ============================================================
+# Volumes
+# ============================================================
+volumes:
+  qdrant-storage:
+  mysql-data:
+  redis-data:
+  gdrive-cache:
